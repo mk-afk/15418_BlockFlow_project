@@ -491,10 +491,7 @@ static void dit_ema_update(DiT* m, float decay) {
 #define CKPT_VERSION 2
 #define CKPT_FLAG_EMA 1
 
-// Writes the weights and, for a training model, the EMA copy.
-static void dit_save(const DiT* m, const char* path) {
-    int hdr[64] = {0};
-    double dh[16] = {0};
+static void dit_checkpoint_header(const DiT* m, int* hdr, double* dh) {
     const DiTConfig* c = &m->cfg;
     int vals[] = {CKPT_MAGIC, CKPT_VERSION, c->img_size, c->in_ch,  c->patch,     c->hidden,   c->depth,
                   c->heads,   c->mlp_ratio, c->num_classes, c->freq_dim, m->block_id, m->num_blocks, m->step,
@@ -502,19 +499,6 @@ static void dit_save(const DiT* m, const char* path) {
     memcpy(hdr, vals, sizeof(vals));
     double dv[] = {m->t_lo, m->t_hi, m->q_lo, m->q_hi, m->ln_mean, m->ln_std, (double)c->t_scale};
     memcpy(dh, dv, sizeof(dv));
-    size_t bytes = m->num_params * sizeof(float);
-    float* buf = (float*)malloc_check(bytes);
-    FILE* f = fopen_check(path, "wb");
-    fwrite_check(hdr, sizeof(int), 64, f);
-    fwrite_check(dh, sizeof(double), 16, f);
-    const float* srcs[2] = {m->params, m->ema};
-    for (int i = 0; i < 2; i++) {
-        if (!srcs[i]) continue;
-        cudaCheck(cudaMemcpy(buf, srcs[i], bytes, cudaMemcpyDeviceToHost));
-        fwrite_check(buf, 1, bytes, f);
-    }
-    fclose(f);
-    free(buf);
 }
 
 // Reads a checkpoint header: model config, block id, number of blocks, logit-normal partition.
