@@ -7,11 +7,12 @@
 //
 // Options: --blocks B (1), --replicas D (ranks / B), --batch images per block per step (512),
 //          --micro images per GPU per micro-batch (32: the full model then uses 3.8 GB of an 8 GB GPU),
-//          --steps (1000), --out DIR (runs/default).
+//          --steps total target (1000), --out DIR (runs/default), --resume CHECKPOINT_DIR.
 // Writes <out>/block<b>.bin at the end and <out>/step<S>/block<b>.bin every SNAPSHOT_EVERY steps
-// (readable by python/blockflow/ckpt.py), <out>/log.jsonl, and <out>/summary.json with the layout,
-// parameter count, all-reduce volume and per-phase time per step.
-#include "trainer.cuh"
+// (readable by python/blockflow/ckpt.py), a JSONL training log, and <out>/summary.json with the layout,
+// parameter count, all-reduce volume and per-phase time per step for this invocation.
+#include "train_checkpoint.cuh"
+#include <filesystem>
 
 // DiT-S/2: each of the B blocks gets MODEL_DEPTH / B layers.
 #define MODEL_PATCH 2
@@ -22,15 +23,26 @@
 #define SNAPSHOT_EVERY 5000
 #define TIMING_WARMUP 5  // steps left out of summary.json
 
+static void create_run_directory(const char* dir) {
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if (error) checkpoint_error(dir, error.message().c_str());
+}
+
 int main(int argc, char** argv) {
     Comm comm;
     comm_init(&comm, &argc, &argv);
     const int root = comm.world_rank == 0;
-    const char *data_path = NULL, *out = "runs/default";
+    const char *data_path = NULL, *out = "runs/default", *resume = NULL;
     int B = 1, D = -1, batch = 512, micro = 32, steps = 1000;
     for (int i = 1; i < argc; i += 2) {
         const char* k = argv[i];
-        const char* v = i + 1 < argc ? argv[i + 1] : "";
+        if (i + 1 >= argc) {
+            if (root) fprintf(stderr, "missing value for %s\n", k);
+            comm_finalize(&comm);
+            return 1;
+        }
+        const char* v = argv[i + 1];
         if (!strcmp(k, "--data")) data_path = v;
         else if (!strcmp(k, "--out")) out = v;
         else if (!strcmp(k, "--blocks")) B = atoi(v);
@@ -38,21 +50,29 @@ int main(int argc, char** argv) {
         else if (!strcmp(k, "--batch")) batch = atoi(v);
         else if (!strcmp(k, "--micro")) micro = atoi(v);
         else if (!strcmp(k, "--steps")) steps = atoi(v);
+        else if (!strcmp(k, "--resume")) resume = v;
         else {
             if (root) fprintf(stderr, "unknown option %s\n", k);
+            comm_finalize(&comm);
             return 1;
         }
     }
-    if (!data_path) {
-        if (root) fprintf(stderr, "usage: train --data FILE [--blocks 1 --replicas P/B --batch 512 --micro 32 --steps 1000 --out DIR]\n");
+    if (!data_path || B < 1 || batch < 1 || micro < 1 || steps < 1) {
+        if (root) fprintf(stderr, "usage: train --data FILE [--blocks 1 --replicas P/B --batch 512 --micro 32 "
+                                 "--steps 1000 --out DIR --resume CHECKPOINT_DIR]\n");
+        comm_finalize(&comm);
         return 1;
     }
     if (D < 0) D = comm.world_size >= B ? comm.world_size / B : 1;
     if (MODEL_DEPTH % B) {
         if (root) fprintf(stderr, "%d layers cannot be split into %d blocks\n", MODEL_DEPTH, B);
+        comm_finalize(&comm);
         return 1;
     }
-    if (comm_layout(&comm, B, D)) return 1;
+    if (comm_layout(&comm, B, D)) {
+        comm_finalize(&comm);
+        return 1;
+    }
     ctx_init();
 
     Dataset data;
@@ -63,6 +83,13 @@ int main(int argc, char** argv) {
     cfg.mlp_ratio = 4; cfg.freq_dim = 256; cfg.t_scale = 1000.0f;
     Trainer tr;
     trainer_init(&tr, &comm, &data, &cfg, batch, micro);
+    TrainingProgress progress = {};
+    if (resume) {
+        progress = trainer_load_checkpoint(&tr, resume);
+        if (steps <= progress.step)
+            checkpoint_error(resume, "--steps must be a total target greater than the checkpoint step");
+        if (root) printf("Resuming from step %d in %s\n", progress.step, resume);
+    }
 
     const char* backend = D == 1 ? "none" : COMM_BACKEND;
     const size_t np_block = tr.models[0].num_params;
@@ -76,23 +103,21 @@ int main(int argc, char** argv) {
             printf("note: ranks share a GPU, so the step times do not measure a %d-GPU run\n", comm.world_size);
         printf("DiT-S/2 on %dx%dx%d images: %d layers per block, %zu params per block, %.1f MB all-reduce per rank per block step\n",
                cfg.img_size, cfg.img_size, cfg.in_ch, cfg.depth, np_block, ar_bytes / 1e6);
-        printf("batch %d per block = %d replicas x %d micro x %d accumulation, %d steps\n", batch, D, micro, tr.accum, steps);
+        printf("batch %d per block = %d replicas x %d micro x %d accumulation, %d steps remaining\n",
+               batch, D, micro, tr.accum, steps - progress.step);
     }
-    char path[1024];
-    snprintf(path, sizeof(path), "mkdir -p '%s'", out);  // on every rank: machines may not share a disk
-    if (system(path) != 0 && root) fprintf(stderr, "warning: could not create %s\n", out);
-    comm_barrier_world(&comm);
+    create_run_directory(out);  // on every rank: machines may not share a disk
     FILE* log = NULL;
     if (root) {
-        snprintf(path, sizeof(path), "%s/log.jsonl", out);
-        log = fopen_check(path, "w");
+        std::string log_name = resume ? "/log.resume-step" + std::to_string(progress.step) + ".jsonl" : "/log.jsonl";
+        log = fopen_check((out + log_name).c_str(), "w");
     }
 
     double t_start = wall_ms(), t_log = t_start;
-    int last_log = 0;
+    int last_log = progress.step;
     PhaseTimes warm = {};
-    for (int step = 0; step < steps; step++) {
-        if (step == TIMING_WARMUP) warm = tr.times;
+    for (int step = progress.step; step < steps; step++) {
+        if (step - progress.step == TIMING_WARMUP) warm = tr.times;
         trainer_step(&tr, step);
         if ((step + 1) % LOG_EVERY == 0 || step + 1 == steps) {
             double loss[MAX_BLOCKS] = {0}, mine[MAX_BLOCKS];
@@ -104,7 +129,7 @@ int main(int argc, char** argv) {
             if (root) {
                 printf("step %6d | %8.1f ms/step | loss", step + 1, ms);
                 fprintf(log, "{\"step\": %d, \"time_s\": %.3f, \"ms_per_step\": %.3f, \"loss\": [", step + 1,
-                        (now - t_start) / 1000.0, ms);
+                        progress.elapsed_s + (now - t_start) / 1000.0, ms);
                 for (int b = 0; b < B; b++) {
                     printf(" b%d %.4f", b, loss[b]);
                     fprintf(log, "%s%.6f", b ? ", " : "", loss[b]);
@@ -118,18 +143,9 @@ int main(int argc, char** argv) {
             last_log = step + 1;
         }
         if ((step + 1) % SNAPSHOT_EVERY == 0 || step + 1 == steps) {
-            int final = step + 1 == steps;
-            if (!final) {
-                snprintf(path, sizeof(path), "mkdir -p '%s/step%d'", out, step + 1);
-                if (system(path) != 0 && root) fprintf(stderr, "warning: could not create a snapshot directory\n");
-                comm_barrier_world(&comm);
-            }
-            if (comm.replica == 0)
-                for (int i = 0; i < tr.nblocks; i++) {
-                    if (final) snprintf(path, sizeof(path), "%s/block%d.bin", out, tr.models[i].block_id);
-                    else snprintf(path, sizeof(path), "%s/step%d/block%d.bin", out, step + 1, tr.models[i].block_id);
-                    dit_save(&tr.models[i], path);
-                }
+            std::string dir = step + 1 == steps ? out : std::string(out) + "/step" + std::to_string(step + 1);
+            create_run_directory(dir.c_str());
+            trainer_save_checkpoint(&tr, dir.c_str(), progress.elapsed_s + (wall_ms() - t_start) / 1000.0);
         }
     }
     cudaCheck(cudaDeviceSynchronize());
@@ -159,16 +175,16 @@ int main(int argc, char** argv) {
         printf("ms per step over %ld steps (mean / max over ranks): compute %.1f / %.1f, all-reduce %.1f / %.1f, "
                "optimizer %.1f / %.1f, step %.1f / %.1f | %.0f images/s | %.2f GB in use\n",
                timed, mean[0], mx[0], mean[1], mx[1], mean[2], mx[2], mean[3], mx[3], ips, mem[0]);
-        snprintf(path, sizeof(path), "%s/summary.json", out);
-        FILE* f = fopen_check(path, "w");
+        FILE* f = fopen_check((std::string(out) + "/summary.json").c_str(), "w");
         fprintf(f,
                 "{\"device\": \"%s\", \"world_size\": %d, \"gpus\": %d, \"hosts\": %d, \"blocks\": %d, \"replicas\": %d, \"groups\": %d,\n"
                 " \"backend\": \"%s\", \"params_per_block\": %zu, \"allreduce_bytes_per_rank_per_block_step\": %.0f,\n"
-                " \"batch_per_block\": %d, \"micro_batch\": %d, \"accumulation\": %d, \"steps\": %d, \"timed_steps\": %ld,\n"
+                " \"batch_per_block\": %d, \"micro_batch\": %d, \"accumulation\": %d, \"steps\": %d, \"start_step\": %d, \"timed_steps\": %ld,\n"
                 " \"ms_mean\": {\"compute\": %.4f, \"allreduce\": %.4f, \"optimizer\": %.4f, \"step\": %.4f},\n"
                 " \"ms_max\": {\"compute\": %.4f, \"allreduce\": %.4f, \"optimizer\": %.4f, \"step\": %.4f},\n"
                 " \"images_per_second\": %.3f, \"device_memory_gb_max\": %.3f}\n",
-                prop.name, comm.world_size, comm.gpus, comm.hosts, B, D, comm.G, backend, np_block, ar_bytes, batch, micro, tr.accum, steps, timed,
+                prop.name, comm.world_size, comm.gpus, comm.hosts, B, D, comm.G, backend, np_block, ar_bytes,
+                batch, micro, tr.accum, steps, progress.step, timed,
                 mean[0], mean[1], mean[2], mean[3], mx[0], mx[1], mx[2], mx[3], ips, mem[0]);
         fclose(f);
         fclose(log);

@@ -38,6 +38,25 @@ and point mpirun at it:
 Options: `--blocks`, `--replicas`, `--batch` (per block, 512), `--micro` (per GPU, 32), `--steps`, `--out`.
 Everything else is a constant at the top of `csrc/trainer.cuh`.
 
+### Resuming training
+
+Pass `--resume DIR` with the directory containing a completed checkpoint. This can be a run directory
+or one of its `step<N>` snapshots. Use the same dataset, block and replica counts, rank count, batch
+and micro-batch as the original run. Set `--steps` to the total target step. For example, resuming
+from step 5,000 with `--steps 40000` runs 35,000 more steps.
+
+The checkpoint restores the raw and EMA weights, AdamW moments, optimizer step and random state for
+each rank. Older weights-only checkpoints still work with the samplers. Resuming requires a checkpoint
+saved by a trainer with resume support. Continuations write `log.resume-step<N>.jsonl` with absolute
+step numbers and elapsed training time carried forward from the checkpoint. The final checkpoint and
+`summary.json` are written to `--out`. Use a separate output directory to retain the pilot checkpoint
+and its summary.
+
+On Delta, set `RESUME` to the checkpoint directory and `STEPS` to the target step in the job environment.
+
+    sbatch --account=<acct>-delta-gpu --export=ALL,B=1,D=4,STEPS=5000,RUN=runs/cifar_pilot scripts/ncsa_cifar.sbatch
+    sbatch --account=<acct>-delta-gpu --export=ALL,B=1,D=4,STEPS=40000,RESUME=runs/cifar_pilot scripts/ncsa_cifar.sbatch
+
 ## Scripts
 
     scripts/ghc_check.sh         tests and step times on one GHC machine

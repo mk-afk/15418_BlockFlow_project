@@ -17,12 +17,16 @@ module load cuda openmpi 2>/dev/null || true
 B=${B:-1}
 D=${D:-4}
 STEPS=${STEPS:-40000}
-RUN=runs/cifar_B${B}_D${D}
+RUN=${RUN:-runs/cifar_B${B}_D${D}}
+train_args=(--data data/cifar10_train.bin --blocks "$B" --replicas "$D" --micro 128 --steps "$STEPS" --out "$RUN")
+if [[ -n ${RESUME:-} ]]; then
+    train_args+=(--resume "$RESUME")
+fi
 make gpu GPU_ARCH=sm_80 USE_NCCL=1
 
-srun --ntasks=$((B * D)) --gpus-per-task=1 ./build/gpu/train --data data/cifar10_train.bin --blocks "$B" \
-    --replicas "$D" --micro 128 --steps "$STEPS" --out "$RUN"
+srun --ntasks=$((B * D)) --gpus-per-task=1 ./build/gpu/train "${train_args[@]}"
 for ckpt in "$RUN"/step*/ "$RUN"/; do
+    [[ -d "$ckpt" ]] || continue
     ./build/gpu/sample --ckpt "$ckpt" --n 10000 --out "$ckpt/samples.npy"
     python3 python/fid_eval.py "$ckpt/samples.npy"
 done
