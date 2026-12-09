@@ -337,6 +337,22 @@ namespace emu {
 inline double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+// The emulated machine has BLOCKFLOW_EMU_GPUS devices (default 1). With that variable set,
+// CUDA_VISIBLE_DEVICES selects and renumbers them like the real runtime, so that the scripts for nodes
+// with several GPUs can be rehearsed. The PCI bus number of a device is its number on the machine.
+inline const std::vector<int>& devices() {
+    static std::vector<int> d;
+    if (d.empty()) {
+        const char* n = getenv("BLOCKFLOW_EMU_GPUS");
+        const char* vis = n ? getenv("CUDA_VISIBLE_DEVICES") : NULL;
+        int total = n && atoi(n) > 0 ? atoi(n) : 1;
+        for (const char* s = vis; s && *s; s = strchr(s, ',') ? strchr(s, ',') + 1 : "")
+            if (atoi(s) >= 0 && atoi(s) < total) d.push_back(atoi(s));
+        for (int i = 0; !vis && i < total; i++) d.push_back(i);
+        if (d.empty()) d.push_back(0);
+    }
+    return d;
+}
 }  // namespace emu
 
 inline cudaError_t cudaMalloc(void** p, size_t n) {
@@ -361,10 +377,11 @@ inline cudaError_t cudaPeekAtLastError() { return cudaSuccess; }
 inline const char* cudaGetErrorString(cudaError_t) { return "emulated CUDA error"; }
 inline cudaError_t cudaSetDevice(int) { return cudaSuccess; }
 inline cudaError_t cudaGetDevice(int* d) { *d = 0; return cudaSuccess; }
-inline cudaError_t cudaGetDeviceCount(int* n) { *n = 1; return cudaSuccess; }
-inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int) {
+inline cudaError_t cudaGetDeviceCount(int* n) { *n = (int)emu::devices().size(); return cudaSuccess; }
+inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int dev) {
     memset(p, 0, sizeof(*p));
     snprintf(p->name, sizeof(p->name), "CPU emulation");
+    p->pciBusID = emu::devices()[dev % emu::devices().size()];
     p->totalGlobalMem = (size_t)8 << 30;
     p->multiProcessorCount = 1; p->major = 8; p->minor = 0; p->maxThreadsPerBlock = 1024;
     p->sharedMemPerBlock = 48 * 1024;

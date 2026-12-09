@@ -33,6 +33,8 @@ make gpu
 [ -f tests/data/tiny.bin ] && [ -f tests/data/dits.bin ] || make testdata
 ./build/gpu/test_dit tests/data/tiny.bin
 ./build/gpu/test_dit tests/data/dits.bin
+./build/gpu/test_dit tests/data/dits.bin fuse
+./build/gpu/test_dit tests/data/dits.bin wide
 mpirun --oversubscribe -np 4 ./build/gpu/test_comm
 
 for B in 1 2 3 4; do

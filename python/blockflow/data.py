@@ -30,17 +30,50 @@ def read_dataset(path: str):
     return images, labels, nc
 
 
-def prepare(name: str, out: str, split: str = "train", root: str = "data/raw") -> None:
-    """Downloads MNIST (zero-padded to 32x32) or CIFAR-10 with torchvision and writes a dataset file."""
-    import torchvision
+CIFAR_URL = "https://www.cs.toronto.edu/~kriz/cifar-10-python.tar.gz"
+CIFAR_MD5 = "c58f30108f718f92721af3b95e74349a"
 
+
+def cifar10_arrays(root: str, train: bool):
+    """CIFAR-10 as (N, 3, 32, 32) uint8 and labels, from the archive of its authors. Needs numpy only and
+    gives the same images in the same order as torchvision."""
+    import hashlib
+    import os
+    import pickle
+    import shutil
+    import tarfile
+    import urllib.request
+
+    os.makedirs(root, exist_ok=True)
+    tgz = os.path.join(root, "cifar-10-python.tar.gz")
+    if not os.path.exists(tgz):
+        print(f"downloading {CIFAR_URL}", flush=True)
+        # With a timeout, a stalled connection ends in an error (run again) instead of waiting forever.
+        with urllib.request.urlopen(CIFAR_URL, timeout=60) as r, open(tgz + ".part", "wb") as f:
+            shutil.copyfileobj(r, f)
+        os.replace(tgz + ".part", tgz)
+    with open(tgz, "rb") as f:
+        assert hashlib.md5(f.read()).hexdigest() == CIFAR_MD5, f"{tgz} is damaged: delete it and run again"
+    names = [f"data_batch_{i}" for i in range(1, 6)] if train else ["test_batch"]
+    images, labels = [], []
+    with tarfile.open(tgz) as tar:
+        for name in names:
+            batch = pickle.load(tar.extractfile(f"cifar-10-batches-py/{name}"), encoding="latin1")
+            images.append(np.asarray(batch["data"], dtype=np.uint8).reshape(-1, 3, 32, 32))
+            labels.extend(batch["labels"])
+    return np.concatenate(images), np.asarray(labels)
+
+
+def prepare(name: str, out: str, split: str = "train", root: str = "data/raw") -> None:
+    """Downloads MNIST (zero-padded to 32x32, needs torchvision) or CIFAR-10 and writes a dataset file."""
     train = split == "train"
     if name == "mnist":
+        import torchvision
+
         ds = torchvision.datasets.MNIST(root, train=train, download=True)
         images = np.pad(ds.data.numpy()[:, None], ((0, 0), (0, 0), (2, 2), (2, 2)))
         labels = ds.targets.numpy()
     else:
-        ds = torchvision.datasets.CIFAR10(root, train=train, download=True)
-        images, labels = ds.data.transpose(0, 3, 1, 2), np.asarray(ds.targets)
+        images, labels = cifar10_arrays(root, train)
     write_dataset(out, images, labels, 10)
     print(f"wrote {out}: {images.shape[0]} images of shape {images.shape[1:]}")

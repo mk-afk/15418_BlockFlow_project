@@ -15,11 +15,16 @@ typedef struct {
     long ones_len;
 } Context;
 static Context g_ctx;
+// train --tf32 1: cuBLAS may round the inputs of a matrix product to TF32 (10 bits of mantissa) and
+// multiply on the tensor cores. Only GPUs since the Ampere generation (A100, A40) have this mode.
+static int g_tf32 = 0;
+static int g_wide = 0;  // the backward reductions of modulation and gates with a thread block per (image, 32 features)
 
 static void ctx_init() {
     cudaCheck(cudaStreamCreate(&g_ctx.stream));
     cublasCheck(cublasCreate(&g_ctx.blas));
     cublasCheck(cublasSetStream(g_ctx.blas, g_ctx.stream));
+    if (g_tf32) cublasCheck(cublasSetMathMode(g_ctx.blas, CUBLAS_TF32_TENSOR_OP_MATH));
     g_ctx.ones = NULL;
     g_ctx.ones_len = 0;
 }
@@ -35,6 +40,37 @@ static void ctx_destroy() {
     if (g_ctx.ones) cudaCheck(cudaFree(g_ctx.ones));
     cublasCheck(cublasDestroy(g_ctx.blas));
     cudaCheck(cudaStreamDestroy(g_ctx.stream));
+}
+
+// ------------------------------------------------------------------ optional time breakdown (train --profile 1)
+// prof_enter(section) waits for the GPU, charges the wall time since the previous call to the section that
+// was active, makes `section` active and returns the previous one. It does nothing unless profiling is on,
+// so a normal run has no extra synchronization.
+enum { PF_BATCH, PF_LINEAR, PF_BIAS, PF_LINEAR_BWD, PF_ATT_MM, PF_ATT_K, PF_NORM, PF_ACT, PF_OTHER, PF_ALLREDUCE,
+       PF_OPT, PF_OUTSIDE, PF_COUNT };
+__attribute__((unused)) static const char* PROF_NAMES[PF_COUNT] = {
+    "batch and loss", "linear layers forward", "bias additions", "linear layers backward", "attention matmuls",
+    "attention softmax and permutes", "LayerNorm, modulation and gates", "GELU and SiLU",
+    "embeddings and conditioning", "all-reduce", "optimizer and EMA", "outside the step"};
+typedef struct {
+    int on, cur;
+    double last, ms[PF_COUNT];
+} Profile;
+static Profile g_prof = {0, PF_OUTSIDE, 0.0, {0}};
+static inline int prof_enter(int section) {
+    int prev = g_prof.cur;
+    if (!g_prof.on) return prev;
+    cudaCheck(cudaStreamSynchronize(g_ctx.stream));
+    double now = wall_ms();
+    g_prof.ms[prev] += now - g_prof.last;
+    g_prof.last = now;
+    g_prof.cur = section;
+    return prev;
+}
+static inline void prof_reset() {
+    if (!g_prof.on) return;
+    prof_enter(g_prof.cur);
+    memset(g_prof.ms, 0, sizeof(g_prof.ms));
 }
 
 // ------------------------------------------------------------------ config and parameters
@@ -255,18 +291,24 @@ static void acts_free(Acts* a) {
 
 // ------------------------------------------------------------------ cuBLAS matmuls (row-major via the transpose trick)
 // out (rows, OC) = inp (rows, IC) @ W^T + b,  W is (OC, IC) like nn.Linear.weight
+// With b == NULL the bias is left to the kernel that reads `out` next (g_fuse_bias).
+static int g_fuse_bias = 0;
 static void matmul_forward(float* out, const float* inp, const float* W, const float* b, long rows, int IC, int OC) {
     const float one = 1.0f, zero = 0.0f;
+    const int pf = prof_enter(PF_LINEAR);
     cublasCheck(cublasSgemm(g_ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, OC, (int)rows, IC, &one, W, IC, inp, IC, &zero, out, OC));
     if (b) {
+        prof_enter(PF_BIAS);
         LAUNCH(k_add_bias, ceil_div(rows * OC, BS), BS, 0, g_ctx.stream)(out, b, rows, OC);
         kernelCheck();
     }
+    prof_enter(pf);
 }
 // dinp (rows, IC) = (or +=) dout @ W;   dW (OC, IC) += dout^T @ inp;   db (OC) += column sums of dout
 static void matmul_backward(float* dinp, float* dW, float* db, const float* dout, const float* inp, const float* W,
                             long rows, int IC, int OC, int accumulate_dinp) {
     const float one = 1.0f, zero = 0.0f;
+    const int pf = prof_enter(PF_LINEAR_BWD);
     if (dinp)
         cublasCheck(cublasSgemm(g_ctx.blas, CUBLAS_OP_N, CUBLAS_OP_N, IC, (int)rows, OC, &one, W, IC, dout, OC,
                                 accumulate_dinp ? &one : &zero, dinp, IC));
@@ -275,28 +317,35 @@ static void matmul_backward(float* dinp, float* dW, float* db, const float* dout
         if (rows > g_ctx.ones_len) ctx_ensure_ones(rows);
         cublasCheck(cublasSgemv(g_ctx.blas, CUBLAS_OP_N, OC, (int)rows, &one, dout, OC, g_ctx.ones, 1, &one, db, 1));
     }
+    prof_enter(pf);
 }
 
 // ------------------------------------------------------------------ attention (non-causal, cuBLAS batched GEMMs)
 // qkv (N,T,3C) -> qkvr = [q|k|v] each (N,NH,T,hs); att (N,NH,T,T) = softmax(q k^T / sqrt(hs)); atty (N,T,C)
-static void attention_forward(float* atty, float* qkvr, float* att, float* buf_y, const float* qkv, int N, int T, int C,
-                              int NH) {
+static void attention_forward(float* atty, float* qkvr, float* att, float* buf_y, const float* qkv, const float* qkv_b,
+                              int N, int T, int C, int NH) {
     int hs = C / NH;
     long NTC = (long)N * T * C;
     float *q = qkvr, *k = qkvr + NTC, *v = qkvr + 2 * NTC;
     cudaStream_t s = g_ctx.stream;
-    LAUNCH(k_permute_qkv, ceil_div(NTC, BS), BS, 0, s)(q, k, v, qkv, N, T, NH, hs);
+    const int pf = prof_enter(PF_ATT_K);
+    LAUNCH(k_permute_qkv, ceil_div(NTC, BS), BS, 0, s)(q, k, v, qkv, qkv_b, N, T, NH, hs);
     kernelCheck();
     const float scale = 1.0f / sqrtf((float)hs), zero = 0.0f, one = 1.0f;
+    prof_enter(PF_ATT_MM);
     cublasCheck(cublasSgemmStridedBatched(g_ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, T, T, hs, &scale, k, hs, (long long)T * hs,
                                           q, hs, (long long)T * hs, &zero, att, T, (long long)T * T, N * NH));
     long rows = (long)N * NH * T;
-    LAUNCH(k_softmax_rows, ceil_div(rows * 32, BS), BS, 0, s)(att, rows, T);
+    prof_enter(PF_ATT_K);
+    LAUNCH(k_softmax_rows, ceil_div(rows * ROW_THREADS, BS), BS, 0, s)(att, rows, T);
     kernelCheck();
+    prof_enter(PF_ATT_MM);
     cublasCheck(cublasSgemmStridedBatched(g_ctx.blas, CUBLAS_OP_N, CUBLAS_OP_N, hs, T, T, &one, v, hs, (long long)T * hs,
                                           att, T, (long long)T * T, &zero, buf_y, hs, (long long)T * hs, N * NH));
+    prof_enter(PF_ATT_K);
     LAUNCH(k_unpermute, ceil_div(NTC, BS), BS, 0, s)(atty, buf_y, N, T, NH, hs);
     kernelCheck();
+    prof_enter(pf);
 }
 // datty (N,T,C) -> dqkv (N,T,3C).  Scratch: dqkvr (3NTC), datt (N NH T T), dbuf_y (NTC).
 static void attention_backward(float* dqkv, float* dqkvr, float* datt, float* dbuf_y, const float* datty,
@@ -308,28 +357,48 @@ static void attention_backward(float* dqkv, float* dqkvr, float* datt, float* db
     cudaStream_t s = g_ctx.stream;
     const float scale = 1.0f / sqrtf((float)hs), zero = 0.0f, one = 1.0f;
     long long sT = (long long)T * hs, sA = (long long)T * T;
+    const int pf = prof_enter(PF_ATT_K);
     LAUNCH(k_unpermute_backward, ceil_div(NTC, BS), BS, 0, s)(dbuf_y, datty, N, T, NH, hs);
     kernelCheck();
+    prof_enter(PF_ATT_MM);
     // datt = dy @ v^T ; dv = att^T @ dy
     cublasCheck(cublasSgemmStridedBatched(g_ctx.blas, CUBLAS_OP_T, CUBLAS_OP_N, T, T, hs, &one, v, hs, sT, dbuf_y, hs, sT,
                                           &zero, datt, T, sA, N * NH));
     cublasCheck(cublasSgemmStridedBatched(g_ctx.blas, CUBLAS_OP_N, CUBLAS_OP_T, hs, T, T, &one, dbuf_y, hs, sT, att, T, sA,
                                           &zero, dv, hs, sT, N * NH));
     long rows = (long)N * NH * T;
-    LAUNCH(k_softmax_backward_rows, ceil_div(rows * 32, BS), BS, 0, s)(datt, att, rows, T);
+    prof_enter(PF_ATT_K);
+    LAUNCH(k_softmax_backward_rows, ceil_div(rows * ROW_THREADS, BS), BS, 0, s)(datt, att, rows, T);
     kernelCheck();
+    prof_enter(PF_ATT_MM);
     // dq = scale * dpre @ k ; dk = scale * dpre^T @ q
     cublasCheck(cublasSgemmStridedBatched(g_ctx.blas, CUBLAS_OP_N, CUBLAS_OP_N, hs, T, T, &scale, k, hs, sT, datt, T, sA,
                                           &zero, dq, hs, sT, N * NH));
     cublasCheck(cublasSgemmStridedBatched(g_ctx.blas, CUBLAS_OP_N, CUBLAS_OP_T, hs, T, T, &scale, q, hs, sT, datt, T, sA,
                                           &zero, dk, hs, sT, N * NH));
+    prof_enter(PF_ATT_K);
     LAUNCH(k_permute_qkv_backward, ceil_div(NTC, BS), BS, 0, s)(dqkv, dq, dk, dv, N, T, NH, hs);
     kernelCheck();
+    prof_enter(pf);
 }
 
 // ------------------------------------------------------------------ forward / loss / backward
 #define GRID(n) ((unsigned)ceil_div((long)(n), BS))
-#define WARP_GRID(rows) ((unsigned)ceil_div((long)(rows) * 32, BS))
+#define WARP_GRID(rows) ((unsigned)ceil_div((long)(rows) * ROW_THREADS, BS))
+static void modulate_backward(float* dxhat, float* dshift, float* dscale, const float* dout, const float* xhat,
+                              const float* scale, int n, int T, int C, int ms, cudaStream_t s) {
+    if (g_wide)
+        LAUNCH(k_modulate_backward_wide, n * ((C + 31) / 32), 32 * WIDE_WARPS, 0, s)(dxhat, dshift, dscale, dout, xhat, scale, n, T, C, ms);
+    else
+        LAUNCH(k_modulate_backward, GRID(n * C), BS, 0, s)(dxhat, dshift, dscale, dout, xhat, scale, n, T, C, ms);
+}
+static void gate_backward(float* dbranch, float* dgate, const float* dx, const float* branch, const float* bias,
+                          const float* gate, int n, int T, int C, int ms, cudaStream_t s) {
+    if (g_wide)
+        LAUNCH(k_gate_backward_wide, n * ((C + 31) / 32), 32 * WIDE_WARPS, 0, s)(dbranch, dgate, dx, branch, bias, gate, n, T, C, ms);
+    else
+        LAUNCH(k_gate_backward, GRID(n * C), BS, 0, s)(dbranch, dgate, dx, branch, bias, gate, n, T, C, ms);
+}
 
 // Inputs a->xp (n,T,P), a->t (n), a->y (n) must be on the device.  Output: a->out (n,T,P).
 static void dit_forward(DiT* m, Acts* a, int n) {
@@ -343,6 +412,8 @@ static void dit_forward(DiT* m, Acts* a, int n) {
     }
     ParamTensors* p = &m->p;
     cudaStream_t s = g_ctx.stream;
+    const int pf = prof_enter(PF_OTHER);
+    const int fz = g_fuse_bias;  // the four linear layers of a block leave their bias to the next kernel
 
     LAUNCH(k_timestep_embed, GRID(n * (F / 2)), BS, 0, s)(a->tfreq, a->t, n, F, c->t_scale);
     matmul_forward(a->t_h, a->tfreq, p->t_w1, p->t_b1, n, F, C);
@@ -368,26 +439,33 @@ static void dit_forward(DiT* m, Acts* a, int n) {
         float* rstd2 = a->rstd2 + l * NT;
         float* h = a->h + l * NT * H;
         float* fo = a->fo + l * NTC;
+        const float *qkv_b = p->qkv_b + (long)l * 3 * C, *proj_b = p->proj_b + (long)l * C;
+        const float *fc1_b = p->fc1_b + (long)l * H, *fc2_b = p->fc2_b + (long)l * C;
 
+        prof_enter(PF_NORM);
         LAUNCH(k_layernorm_forward, WARP_GRID(NT), BS, 0, s)(ln1, rstd1, a->x, NT, C, LN_EPS);
         LAUNCH(k_modulate, GRID(NTC), BS, 0, s)(a->buf_m, ln1, mod + 0 * C, mod + 1 * C, n, T, C, ms);
-        matmul_forward(a->buf_qkv, a->buf_m, p->qkv_w + (long)l * 3 * C * C, p->qkv_b + (long)l * 3 * C, NT, C, 3 * C);
-        attention_forward(atty, qkvr, att, a->buf_y, a->buf_qkv, n, T, C, NH);
-        matmul_forward(ao, atty, p->proj_w + (long)l * C * C, p->proj_b + (long)l * C, NT, C, C);
-        LAUNCH(k_gate_residual, GRID(NTC), BS, 0, s)(a->x, ao, mod + 2 * C, n, T, C, ms);
+        matmul_forward(a->buf_qkv, a->buf_m, p->qkv_w + (long)l * 3 * C * C, fz ? NULL : qkv_b, NT, C, 3 * C);
+        attention_forward(atty, qkvr, att, a->buf_y, a->buf_qkv, fz ? qkv_b : NULL, n, T, C, NH);
+        matmul_forward(ao, atty, p->proj_w + (long)l * C * C, fz ? NULL : proj_b, NT, C, C);
+        LAUNCH(k_gate_residual, GRID(NTC), BS, 0, s)(a->x, ao, fz ? proj_b : NULL, mod + 2 * C, n, T, C, ms);
 
         LAUNCH(k_layernorm_forward, WARP_GRID(NT), BS, 0, s)(ln2, rstd2, a->x, NT, C, LN_EPS);
         LAUNCH(k_modulate, GRID(NTC), BS, 0, s)(a->buf_m, ln2, mod + 3 * C, mod + 4 * C, n, T, C, ms);
-        matmul_forward(h, a->buf_m, p->fc1_w + (long)l * H * C, p->fc1_b + (long)l * H, NT, C, H);
-        LAUNCH(k_gelu, GRID(NT * H), BS, 0, s)(a->buf_g, h, NT * H);
-        matmul_forward(fo, a->buf_g, p->fc2_w + (long)l * C * H, p->fc2_b + (long)l * C, NT, H, C);
-        LAUNCH(k_gate_residual, GRID(NTC), BS, 0, s)(a->x, fo, mod + 5 * C, n, T, C, ms);
+        matmul_forward(h, a->buf_m, p->fc1_w + (long)l * H * C, fz ? NULL : fc1_b, NT, C, H);
+        prof_enter(PF_ACT);
+        LAUNCH(k_gelu, GRID(NT * H), BS, 0, s)(a->buf_g, h, fz ? fc1_b : NULL, NT * H, H);
+        matmul_forward(fo, a->buf_g, p->fc2_w + (long)l * C * H, fz ? NULL : fc2_b, NT, H, C);
+        prof_enter(PF_NORM);
+        LAUNCH(k_gate_residual, GRID(NTC), BS, 0, s)(a->x, fo, fz ? fc2_b : NULL, mod + 5 * C, n, T, C, ms);
         kernelCheck();
     }
+    prof_enter(PF_NORM);
     LAUNCH(k_layernorm_forward, WARP_GRID(NT), BS, 0, s)(a->lnf, a->rstdf, a->x, NT, C, LN_EPS);
     LAUNCH(k_modulate, GRID(NTC), BS, 0, s)(a->buf_m, a->lnf, a->fmod, a->fmod + C, n, T, C, 2 * C);
     matmul_forward(a->out, a->buf_m, p->f_out_w, p->f_out_b, NT, C, P);
     kernelCheck();
+    prof_enter(pf);
 }
 
 // MSE flow-matching loss.  Writes a->dout = grad_scale * d(mean loss)/d(out) and adds
@@ -410,11 +488,12 @@ static void dit_backward(DiT* m, Acts* a, int n) {
     const int ms = L * 6 * C;
     ParamTensors *p = &m->p, *g = &m->g;
     cudaStream_t s = g_ctx.stream;
+    const int pf = prof_enter(PF_NORM);
 
     // final layer: out = Linear(modulate(LN(x), shift_f, scale_f))
     LAUNCH(k_modulate, GRID(NTC), BS, 0, s)(a->buf_m, a->lnf, a->fmod, a->fmod + C, n, T, C, 2 * C);  // recompute
     matmul_backward(a->dm, g->f_out_w, g->f_out_b, a->dout, a->buf_m, p->f_out_w, NT, C, P, 0);
-    LAUNCH(k_modulate_backward, GRID(n * C), BS, 0, s)(a->dln, a->dfmod, a->dfmod + C, a->dm, a->lnf, a->fmod + C, n, T, C, 2 * C);
+    modulate_backward(a->dln, a->dfmod, a->dfmod + C, a->dm, a->lnf, a->fmod + C, n, T, C, 2 * C, s);
     cudaCheck(cudaMemsetAsync(a->dres, 0, NTC * sizeof(float), s));
     LAUNCH(k_layernorm_backward, WARP_GRID(NT), BS, 0, s)(a->dres, a->dln, a->lnf, a->rstdf, NT, C);
     kernelCheck();
@@ -432,33 +511,40 @@ static void dit_backward(DiT* m, Acts* a, int n) {
         const float* rstd2 = a->rstd2 + l * NT;
         const float* h = a->h + l * NT * H;
         const float* fo = a->fo + l * NTC;
+        // with g_fuse_bias the stored outputs of proj, fc1 and fc2 do not include their bias
+        const float* proj_b = g_fuse_bias ? p->proj_b + (long)l * C : NULL;
+        const float* fc1_b = g_fuse_bias ? p->fc1_b + (long)l * H : NULL;
+        const float* fc2_b = g_fuse_bias ? p->fc2_b + (long)l * C : NULL;
 
         // MLP branch: x_out = x_mid + gate2 * fc2(gelu(fc1(modulate(LN(x_mid)))))
-        LAUNCH(k_gate_backward, GRID(n * C), BS, 0, s)(a->dbranch, dmod + 5 * C, a->dres, fo, mod + 5 * C, n, T, C, ms);
-        LAUNCH(k_gelu, GRID(NT * H), BS, 0, s)(a->buf_g, h, NT * H);  // recompute
+        gate_backward(a->dbranch, dmod + 5 * C, a->dres, fo, fc2_b, mod + 5 * C, n, T, C, ms, s);
+        prof_enter(PF_ACT);
+        LAUNCH(k_gelu, GRID(NT * H), BS, 0, s)(a->buf_g, h, fc1_b, NT * H, H);  // recompute
         matmul_backward(a->dh, g->fc2_w + (long)l * C * H, g->fc2_b + (long)l * C, a->dbranch, a->buf_g,
                         p->fc2_w + (long)l * C * H, NT, H, C, 0);
-        LAUNCH(k_gelu_backward, GRID(NT * H), BS, 0, s)(a->dh, h, a->dh, NT * H);
+        LAUNCH(k_gelu_backward, GRID(NT * H), BS, 0, s)(a->dh, h, fc1_b, a->dh, NT * H, H);
+        prof_enter(PF_NORM);
         LAUNCH(k_modulate, GRID(NTC), BS, 0, s)(a->buf_m, ln2, mod + 3 * C, mod + 4 * C, n, T, C, ms);  // recompute
         matmul_backward(a->dm, g->fc1_w + (long)l * H * C, g->fc1_b + (long)l * H, a->dh, a->buf_m,
                         p->fc1_w + (long)l * H * C, NT, C, H, 0);
-        LAUNCH(k_modulate_backward, GRID(n * C), BS, 0, s)(a->dln, dmod + 3 * C, dmod + 4 * C, a->dm, ln2, mod + 4 * C, n, T, C, ms);
+        modulate_backward(a->dln, dmod + 3 * C, dmod + 4 * C, a->dm, ln2, mod + 4 * C, n, T, C, ms, s);
         LAUNCH(k_layernorm_backward, WARP_GRID(NT), BS, 0, s)(a->dres, a->dln, ln2, rstd2, NT, C);
         kernelCheck();
 
         // attention branch: x_mid = x_in + gate1 * proj(attn(modulate(LN(x_in))))
-        LAUNCH(k_gate_backward, GRID(n * C), BS, 0, s)(a->dbranch, dmod + 2 * C, a->dres, ao, mod + 2 * C, n, T, C, ms);
+        gate_backward(a->dbranch, dmod + 2 * C, a->dres, ao, proj_b, mod + 2 * C, n, T, C, ms, s);
         matmul_backward(a->datty, g->proj_w + (long)l * C * C, g->proj_b + (long)l * C, a->dbranch, atty,
                         p->proj_w + (long)l * C * C, NT, C, C, 0);
         attention_backward(a->buf_qkv, a->dqkvr, a->datt, a->buf_y, a->datty, qkvr, att, n, T, C, NH);
         LAUNCH(k_modulate, GRID(NTC), BS, 0, s)(a->buf_m, ln1, mod + 0 * C, mod + 1 * C, n, T, C, ms);  // recompute
         matmul_backward(a->dm, g->qkv_w + (long)l * 3 * C * C, g->qkv_b + (long)l * 3 * C, a->buf_qkv, a->buf_m,
                         p->qkv_w + (long)l * 3 * C * C, NT, C, 3 * C, 0);
-        LAUNCH(k_modulate_backward, GRID(n * C), BS, 0, s)(a->dln, dmod + 0 * C, dmod + 1 * C, a->dm, ln1, mod + 1 * C, n, T, C, ms);
+        modulate_backward(a->dln, dmod + 0 * C, dmod + 1 * C, a->dm, ln1, mod + 1 * C, n, T, C, ms, s);
         LAUNCH(k_layernorm_backward, WARP_GRID(NT), BS, 0, s)(a->dres, a->dln, ln1, rstd1, NT, C);
         kernelCheck();
     }
     // patch embedding (input is data: no input gradient)
+    prof_enter(PF_OTHER);
     matmul_backward(NULL, g->x_emb_w, g->x_emb_b, a->dres, a->xp, p->x_emb_w, NT, P, C, 0);
     // conditioning: every adaLN linear reads sc = SiLU(c)
     matmul_backward(a->dsc, g->ada_w, g->ada_b, a->dmod, a->sc, p->ada_w, n, C, ms, 0);
@@ -469,6 +555,7 @@ static void dit_backward(DiT* m, Acts* a, int n) {
     LAUNCH(k_silu_backward, GRID(n * C), BS, 0, s)(a->dt_a, a->dt_a, a->t_h, (long)n * C);
     matmul_backward(NULL, g->t_w1, g->t_b1, a->dt_a, a->tfreq, p->t_w1, n, F, C, 0);
     kernelCheck();
+    prof_enter(pf);
 }
 
 static void dit_zero_grad(DiT* m) { cudaCheck(cudaMemsetAsync(m->grads, 0, m->num_params * sizeof(float), g_ctx.stream)); }
@@ -491,6 +578,7 @@ static void dit_ema_update(DiT* m, float decay) {
 #define CKPT_VERSION 2
 #define CKPT_FLAG_EMA 1
 
+// The header of a checkpoint (64 ints and 16 doubles). csrc/train_checkpoint.cuh writes the file.
 static void dit_checkpoint_header(const DiT* m, int* hdr, double* dh) {
     const DiTConfig* c = &m->cfg;
     int vals[] = {CKPT_MAGIC, CKPT_VERSION, c->img_size, c->in_ch,  c->patch,     c->hidden,   c->depth,

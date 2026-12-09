@@ -1,6 +1,9 @@
 // test_dit.cu - checks the C/CUDA DiT against PyTorch (python/make_test_case.py).
 //
-//   ./test_dit tests/data/tiny.bin
+//   ./test_dit tests/data/tiny.bin [fuse|tf32]      tests the path of train --fuse 1 or --tf32 1
+//
+// With tf32 on a GPU that has this mode, the errors show what the rounding of TF32 costs. They can
+// exceed the tolerance, which was chosen for 32-bit products.
 //
 // Checks the training batch, the forward output, the loss, every parameter gradient, a K-step AdamW loss
 // curve, and two-block Euler sampling. Error per tensor: max|got - ref| / max|ref| and ||got - ref|| / ||ref||,
@@ -45,10 +48,13 @@ static std::vector<T> read_vec(FILE* f, long n) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s testcase.bin\n", argv[0]);
+    if (argc < 2 || argc > 3 || (argc == 3 && strcmp(argv[2], "fuse") && strcmp(argv[2], "tf32") && strcmp(argv[2], "wide"))) {
+        fprintf(stderr, "usage: %s testcase.bin [fuse|tf32|wide]\n", argv[0]);
         return 2;
     }
+    g_fuse_bias = argc == 3 && !strcmp(argv[2], "fuse");
+    g_tf32 = argc == 3 && !strcmp(argv[2], "tf32");
+    g_wide = argc == 3 && !strcmp(argv[2], "wide");
     FILE* f = fopen_check(argv[1], "rb");
     std::vector<int> h = read_vec<int>(f, 32);
     std::vector<float> fh = read_vec<float>(f, 16);

@@ -33,8 +33,9 @@ static std::vector<float> fetch(const float* dev, size_t n) {
     return v;
 }
 
-static void test_layout(Comm* base, int B, int D, Dataset* data) {
+static void test_layout(Comm* base, int B, int D, Dataset* data, int bf16 = 0, int overlap = 0) {
     Comm c = *base;
+    c.bf16 = bf16;
     if (comm_layout(&c, B, D)) {
         g_fail++;
         return;
@@ -45,6 +46,7 @@ static void test_layout(Comm* base, int B, int D, Dataset* data) {
     const int GB = (8 % c.world_size == 0) ? 8 : 2 * c.world_size, STEPS = 3, block = c.owned[0];
     Trainer dp, ref;
     trainer_init(&dp, &c, data, &cfg, GB, GB / D);  // one micro-batch per replica
+    const char* no_overlap = overlap ? trainer_overlap(&dp) : NULL;
     Comm local;
     comm_local(&local, B, block);
     trainer_init(&ref, &local, data, &cfg, GB, GB / 2);  // whole batch in one process, 2 micro-batches
@@ -67,6 +69,7 @@ static void test_layout(Comm* base, int B, int D, Dataset* data) {
 
     size_t np = dp.models[0].num_params;
     trainer_step(&dp, 0);
+    trainer_drain(&dp);  // with the overlapped all-reduce the averaged gradient is still on its way
     trainer_step(&ref, 0);
     double eg = rel_err(fetch(dp.models[0].grads, np), fetch(ref.models[0].grads, np));
     double ld[MAX_BLOCKS], lr[MAX_BLOCKS];
@@ -74,15 +77,37 @@ static void test_layout(Comm* base, int B, int D, Dataset* data) {
     trainer_read_losses(&ref, 1, lr);
     double el = fabs(ld[0] - lr[0]) / fabs(lr[0]);
     for (int s = 1; s < STEPS; s++) {
-        trainer_step(&dp, s);
+        trainer_step(&dp, s);  // overlapped: updates wait from one step to the next
         trainer_step(&ref, s);
     }
-    std::vector<float> w = fetch(dp.models[0].params, np);
-    double ew = rel_err(w, fetch(ref.models[0].params, np));
-    bool ok = eg <= 1e-5 && el <= 1e-5 && ew <= 1e-5;
+    trainer_drain(&dp);
+    double ew = rel_err(fetch(dp.models[0].params, np), fetch(ref.models[0].params, np));
+    std::vector<float> w;  // the weights and their averages of every block of this rank
+    for (int i = 0; i < dp.nblocks; i++)
+        for (const float* p : {dp.models[i].params, dp.models[i].ema}) {
+            std::vector<float> v = fetch(p, dp.models[i].num_params);
+            w.insert(w.end(), v.begin(), v.end());
+        }
+    // bfloat16 rounds every gradient and every partial sum to 8 significant bits (relative error 2^-8 each),
+    // and Adam then turns gradients that are only rounding noise into full steps of either sign
+    bool ok = bf16 ? eg <= 3e-2 && el <= 1e-5 && ew <= 1e-2 : eg <= 1e-5 && el <= 1e-5 && ew <= 1e-5;
+    if (overlap && !no_overlap) {  // the same steps with the blocking all-reduce give the same bits
+        Trainer blk;
+        trainer_init(&blk, &c, data, &cfg, GB, GB / D);
+        blk.override_batch = &ob;
+        for (int s = 0; s < STEPS; s++) trainer_step(&blk, s);
+        std::vector<float> wb;
+        for (int i = 0; i < blk.nblocks; i++)
+            for (const float* p : {blk.models[i].params, blk.models[i].ema}) {
+                std::vector<float> v = fetch(p, blk.models[i].num_params);
+                wb.insert(wb.end(), v.begin(), v.end());
+            }
+        ok &= dp.overlap && !blk.overlap && w.size() == wb.size() && !memcmp(w.data(), wb.data(), w.size() * sizeof(float));
+        trainer_free(&blk);
+    }
 
     // replicas of a block identical, different blocks different
-    uint64_t hsh = fnv1a(w.data(), np * sizeof(float));
+    uint64_t hsh = fnv1a(w.data(), w.size() * sizeof(float));
     int r = c.world_rank, P = c.world_size;
     std::vector<double> all(3 * P, 0.0);
     all[3 * r] = (double)(hsh >> 32);
@@ -100,9 +125,12 @@ static void test_layout(Comm* base, int B, int D, Dataset* data) {
     double worst[3] = {eg, el, ew}, nfail[1] = {ok ? 0.0 : 1.0};
     comm_max_world(&c, worst, 3);
     comm_sum_world(&c, nfail, 1);
+    if (r == 0 && no_overlap)
+        printf("  B=%d D=%d%s: the overlapped all-reduce is not tested: %s\n", B, D, bf16 ? " bfloat16" : "", no_overlap);
     if (r == 0)
-        printf("  B=%d D=%d: gradient %.1e | loss %.1e | weights after %d steps %.1e | replicas identical, blocks differ: %s\n",
-               B, D, worst[0], worst[1], STEPS, worst[2], nfail[0] == 0 ? "ok" : "FAIL");
+        printf("  B=%d D=%d%s%s: gradient %.1e | loss %.1e | weights after %d steps %.1e | replicas identical, blocks differ%s: %s\n",
+               B, D, bf16 ? " bfloat16" : "", overlap && !no_overlap ? " overlapped" : "", worst[0], worst[1], STEPS, worst[2],
+               overlap && !no_overlap ? ", same bits as the blocking all-reduce" : "", nfail[0] == 0 ? "ok" : "FAIL");
     cudaCheck(cudaFree(d_noise));
     trainer_free(&dp);
     trainer_free(&ref);
@@ -111,7 +139,7 @@ static void test_layout(Comm* base, int B, int D, Dataset* data) {
 
 int main(int argc, char** argv) {
     Comm base;
-    comm_init(&base, &argc, &argv);
+    comm_init(&base, &argc, &argv, COMM_OVERLAP);  // a second thread may call MPI, for the overlapped all-reduce
     ctx_init();
     int P = base.world_size;
     if (base.world_rank == 0)
@@ -130,6 +158,14 @@ int main(int argc, char** argv) {
     test_layout(&base, 1, P, &data);                          // pure data parallelism
     if (P % 2 == 0 && P >= 4) test_layout(&base, 2, P / 2, &data);  // hybrid
     if (P >= 2) test_layout(&base, P, 1, &data);              // blocks only
+#if defined(USE_MPI) && !defined(USE_NCCL)
+    if (P >= 2) test_layout(&base, 1, P, &data, 1);          // pure data parallelism, gradients as bfloat16
+    if (P % 2 == 0 && P >= 4) test_layout(&base, 2, P / 2, &data, 1);
+    // two blocks on every GPU: the all-reduce of one block overlaps the gradient of the other (train --overlap 1)
+    if (P >= 2) test_layout(&base, 2, P, &data, 0, 1);
+    if (P >= 2) test_layout(&base, 2, P, &data, 1, 1);
+    if (P % 2 == 0 && P >= 4) test_layout(&base, 4, P / 2, &data, 0, 1);  // two groups with two blocks each
+#endif
 
     dataset_free(&data);
     double f[1] = {(double)g_fail};

@@ -149,6 +149,41 @@ __global__ void k_add_pos(float* x, const float* pos, int N, long TC) {
 }
 
 // ------------------------------------------------------------------ LayerNorm without affine (warp per row)
+// The row kernels (LayerNorm and softmax, forward and backward) give one warp to each row: every lane strides
+// through the row, so a warp reads consecutive addresses, and warp shuffles add up the 32 partial results.
+// -DBF_NAIVE_ROWS (make build/gpu/train_naive) compiles the direct mapping instead, one thread per row, to
+// measure what the warp mapping gains. ROW_THREADS is the number of threads that a row gets.
+#ifdef BF_NAIVE_ROWS
+#define ROW_THREADS 1
+__global__ void k_layernorm_forward(float* out, float* rstd, const float* inp, long rows, int C, float eps) {
+    long row = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    const float* x = inp + row * C;
+    float s = 0.0f, v = 0.0f;
+    for (int i = 0; i < C; i++) s += x[i];
+    float mean = s / C;
+    for (int i = 0; i < C; i++) v += (x[i] - mean) * (x[i] - mean);
+    float r = rsqrtf(v / C + eps);
+    for (int i = 0; i < C; i++) out[row * C + i] = (x[i] - mean) * r;
+    rstd[row] = r;
+}
+__global__ void k_layernorm_backward(float* dinp, const float* dout, const float* xhat, const float* rstd, long rows,
+                                     int C) {
+    long row = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    const float* g = dout + row * C;
+    const float* xh = xhat + row * C;
+    float a = 0.0f, b = 0.0f;
+    for (int i = 0; i < C; i++) {
+        a += g[i];
+        b += g[i] * xh[i];
+    }
+    a /= C;
+    b /= C;
+    for (int i = 0; i < C; i++) dinp[row * C + i] += rstd[row] * (g[i] - a - xh[i] * b);
+}
+#else
+#define ROW_THREADS 32
 __global__ void k_layernorm_forward(float* out, float* rstd, const float* inp, long rows, int C, float eps) {
     long row = ((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
@@ -186,6 +221,7 @@ __global__ void k_layernorm_backward(float* dinp, const float* dout, const float
     float* d = dinp + row * C;
     for (int i = lane; i < C; i += 32) d[i] += r * (g[i] - a - xh[i] * b);
 }
+#endif
 
 // ------------------------------------------------------------------ adaLN modulation and gating
 // out[n,t,j] = xhat[n,t,j] * (1 + scale[n*ms+j]) + shift[n*ms+j]
@@ -215,42 +251,107 @@ __global__ void k_modulate_backward(float* dxhat, float* dshift, float* dscale, 
     dshift[(long)n * ms + j] = ash;
     dscale[(long)n * ms + j] = asc;
 }
-// x += gate * branch
-__global__ void k_gate_residual(float* x, const float* branch, const float* gate, int N, int T, int C, int ms) {
+// A kernel that reads the output of a linear layer can add the bias of that layer itself (train --fuse 1).
+// Its `bias` argument is NULL when matmul_forward has added the bias already.
+// x += gate * (branch + bias)
+__global__ void k_gate_residual(float* x, const float* branch, const float* bias, const float* gate, int N, int T, int C,
+                                int ms) {
     long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (long)N * T * C) return;
     int j = (int)(i % C);
     long n = i / ((long)T * C);
-    x[i] += gate[n * ms + j] * branch[i];
+    float br = branch[i];
+    if (bias) br += bias[j];
+    x[i] += gate[n * ms + j] * br;
 }
-// Thread per (n, j): dbranch = dx * gate; dgate = sum_t dx * branch.
-__global__ void k_gate_backward(float* dbranch, float* dgate, const float* dx, const float* branch, const float* gate,
-                                int N, int T, int C, int ms) {
+// Thread per (n, j): dbranch = dx * gate; dgate = sum_t dx * (branch + bias).
+__global__ void k_gate_backward(float* dbranch, float* dgate, const float* dx, const float* branch, const float* bias,
+                                const float* gate, int N, int T, int C, int ms) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N * C) return;
     int n = i / C, j = i % C;
     float g = gate[(long)n * ms + j], acc = 0.0f;
     for (int t = 0; t < T; t++) {
         long k = ((long)n * T + t) * C + j;
-        float d = dx[k];
+        float d = dx[k], br = branch[k];
+        if (bias) br += bias[j];
         dbranch[k] = d * g;
-        acc += d * branch[k];
+        acc += d * br;
     }
     dgate[(long)n * ms + j] = acc;
 }
 
+// The same two reductions with one thread block per (image, 32 features) (train --wide 1). Its 8 warps split
+// the tokens, every warp reads 32 neighboring features of a token, and shared memory adds up the 8
+// partial sums. A micro-batch of n images starts n * C / 32 thread blocks instead of n * C / 256.
+#define WIDE_WARPS 8
+__global__ void k_modulate_backward_wide(float* dxhat, float* dshift, float* dscale, const float* dout,
+                                         const float* xhat, const float* scale, int N, int T, int C, int ms) {
+    __shared__ float part[2][WIDE_WARPS][32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, cg = (C + 31) / 32;
+    int n = blockIdx.x / cg, j = (blockIdx.x % cg) * 32 + lane;
+    float ash = 0.0f, asc = 0.0f;
+    if (j < C) {
+        float s = 1.0f + scale[(long)n * ms + j];
+        for (int t = w; t < T; t += WIDE_WARPS) {
+            long k = ((long)n * T + t) * C + j;
+            float g = dout[k];
+            dxhat[k] = g * s;
+            ash += g;
+            asc += g * xhat[k];
+        }
+    }
+    part[0][w][lane] = ash;
+    part[1][w][lane] = asc;
+    __syncthreads();
+    if (w == 0 && j < C) {
+        for (int q = 1; q < WIDE_WARPS; q++) {
+            ash += part[0][q][lane];
+            asc += part[1][q][lane];
+        }
+        dshift[(long)n * ms + j] = ash;
+        dscale[(long)n * ms + j] = asc;
+    }
+}
+__global__ void k_gate_backward_wide(float* dbranch, float* dgate, const float* dx, const float* branch, const float* bias,
+                                     const float* gate, int N, int T, int C, int ms) {
+    __shared__ float part[WIDE_WARPS][32];
+    int lane = threadIdx.x & 31, w = threadIdx.x >> 5, cg = (C + 31) / 32;
+    int n = blockIdx.x / cg, j = (blockIdx.x % cg) * 32 + lane;
+    float acc = 0.0f;
+    if (j < C) {
+        float g = gate[(long)n * ms + j], b = bias ? bias[j] : 0.0f;
+        for (int t = w; t < T; t += WIDE_WARPS) {
+            long k = ((long)n * T + t) * C + j;
+            float d = dx[k];
+            dbranch[k] = d * g;
+            acc += d * (branch[k] + b);
+        }
+    }
+    part[w][lane] = acc;
+    __syncthreads();
+    if (w == 0 && j < C) {
+        for (int q = 1; q < WIDE_WARPS; q++) acc += part[q][lane];
+        dgate[(long)n * ms + j] = acc;
+    }
+}
+
 // ------------------------------------------------------------------ GELU (tanh approximation, as PyTorch)
-__global__ void k_gelu(float* out, const float* inp, long n) {
+__global__ void k_gelu(float* out, const float* inp, const float* bias, long n, int OC) {  // gelu(inp + bias)
     long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float x = inp[i];
+        if (bias) x += bias[i % OC];
         out[i] = 0.5f * x * (1.0f + tanhf(GELU_BETA * (x + GELU_KAPPA * x * x * x)));
     }
 }
-__global__ void k_gelu_backward(float* dinp, const float* inp, const float* dout, long n) {  // dinp may alias dout
+__global__ void k_gelu_backward(float* dinp, const float* inp, const float* bias, const float* dout, long n,
+                                int OC) {  // dinp may alias dout
     long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        float x = inp[i], x2 = x * x;
+        float x = inp[i];
+        if (bias) x += bias[i % OC];
+        float x2 = x * x;
         float th = tanhf(GELU_BETA * (x + GELU_KAPPA * x2 * x));
         float dleft = 0.5f * (1.0f + th);
         float dright = 0.5f * x * (1.0f - th * th) * GELU_BETA * (1.0f + 3.0f * GELU_KAPPA * x2);
@@ -259,8 +360,9 @@ __global__ void k_gelu_backward(float* dinp, const float* inp, const float* dout
 }
 
 // ------------------------------------------------------------------ attention layout + softmax
-// qkv (N, T, 3, NH, hs) -> q, k, v (N, NH, T, hs)
-__global__ void k_permute_qkv(float* q, float* k, float* v, const float* qkv, int N, int T, int NH, int hs) {
+// qkv (N, T, 3, NH, hs) + bias (3, NH, hs) -> q, k, v (N, NH, T, hs)
+__global__ void k_permute_qkv(float* q, float* k, float* v, const float* qkv, const float* bias, int N, int T, int NH,
+                              int hs) {
     long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (long)N * NH * T * hs) return;
     int d = (int)(i % hs);
@@ -270,9 +372,16 @@ __global__ void k_permute_qkv(float* q, float* k, float* v, const float* qkv, in
     int h = (int)(r % NH);
     long n = r / NH;
     long src = ((n * T + t) * 3 * NH + h) * hs + d;
-    q[i] = qkv[src];
-    k[i] = qkv[src + (long)NH * hs];
-    v[i] = qkv[src + 2L * NH * hs];
+    int C = NH * hs, c = h * hs + d;
+    float bq = 0.0f, bk = 0.0f, bv = 0.0f;
+    if (bias) {
+        bq = bias[c];
+        bk = bias[C + c];
+        bv = bias[2 * C + c];
+    }
+    q[i] = qkv[src] + bq;
+    k[i] = qkv[src + (long)NH * hs] + bk;
+    v[i] = qkv[src + 2L * NH * hs] + bv;
 }
 __global__ void k_permute_qkv_backward(float* dqkv, const float* dq, const float* dk, const float* dv, int N, int T,
                                        int NH, int hs) {
@@ -313,6 +422,29 @@ __global__ void k_unpermute_backward(float* dy, const float* dout, int N, int T,
     dy[i] = dout[(n * T + t) * NH * hs + (long)h * hs + d];
 }
 // In-place row softmax over T keys (non-causal); warp per row.
+#ifdef BF_NAIVE_ROWS
+__global__ void k_softmax_rows(float* att, long rows, int T) {
+    long row = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    float* a = att + row * T;
+    float m = -INFINITY, s = 0.0f;
+    for (int i = 0; i < T; i++) m = fmaxf(m, a[i]);
+    for (int i = 0; i < T; i++) {
+        a[i] = expf(a[i] - m);
+        s += a[i];
+    }
+    for (int i = 0; i < T; i++) a[i] *= 1.0f / s;
+}
+__global__ void k_softmax_backward_rows(float* datt, const float* att, long rows, int T) {
+    long row = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) return;
+    float* d = datt + row * T;
+    const float* a = att + row * T;
+    float s = 0.0f;
+    for (int i = 0; i < T; i++) s += a[i] * d[i];
+    for (int i = 0; i < T; i++) d[i] = a[i] * (d[i] - s);
+}
+#else
 __global__ void k_softmax_rows(float* att, long rows, int T) {
     long row = ((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
@@ -342,6 +474,7 @@ __global__ void k_softmax_backward_rows(float* datt, const float* att, long rows
     s = warp_reduce_sum(s);
     for (int i = lane; i < T; i += 32) d[i] = a[i] * (d[i] - s);
 }
+#endif
 
 // ------------------------------------------------------------------ flow-matching loss
 // dout = gscale * 2 (out - target); partial[block] = sum of squared errors of this block.

@@ -1,4 +1,4 @@
-"""Downloads MNIST or CIFAR-10 with torchvision and writes a BlockFlow dataset file.
+"""Downloads CIFAR-10 (needs numpy only) or MNIST (needs torchvision) and writes a BlockFlow dataset file.
 
     python python/prepare_data.py cifar10 data/cifar10_train.bin
     python python/prepare_data.py mnist data/mnist_train.bin          # padded to 32x32
