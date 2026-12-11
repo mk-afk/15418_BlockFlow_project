@@ -10,3 +10,4 @@ __pycache__/
 report/*.aux
 report/*.log
 report/*.out
+/scripts/modal/source.tar.gz
